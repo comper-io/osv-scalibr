@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/osv-scalibr/enricher/vulnmatch/osvlocal/internal/vulns"
 	osvutil "github.com/google/osv-scalibr/enricher/vulnmatch/osvutil"
 	"github.com/google/osv-scalibr/extractor"
 	"github.com/google/osv-scalibr/log"
@@ -110,7 +111,11 @@ func (matcher *localMatcher) MatchVulnerabilities(ctx context.Context, pkg *extr
 		return nil, err
 	}
 
-	return VulnerabilitiesAffectingPackage(db.Vulnerabilities, pkg), nil
+	candidates := db.Vulnerabilities
+	if eco != "GIT" {
+		candidates = db.vulnerabilitiesByPackage[vulns.NormalizeName(np.Name, string(eco))]
+	}
+	return VulnerabilitiesAffectingPackage(candidates, pkg), nil
 }
 
 func (matcher *localMatcher) loadDBFromCache(ctx context.Context, eco osvconstants.Ecosystem, invs []*extractor.Package) (*zipDB, error) {
