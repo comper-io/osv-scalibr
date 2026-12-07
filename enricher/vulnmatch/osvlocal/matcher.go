@@ -156,7 +156,7 @@ func (matcher *localMatcher) loadSQLiteStore(ctx context.Context, eco osvconstan
 	entry.mu.Unlock()
 
 	if err := store.Ensure(ctx); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("could not load db for %s ecosystem: %w", eco, err)
 	}
 	return store, nil
 }

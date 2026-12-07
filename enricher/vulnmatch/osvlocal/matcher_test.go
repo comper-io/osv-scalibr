@@ -15,8 +15,10 @@
 package osvlocal
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,6 +26,7 @@ import (
 
 	"github.com/google/osv-scalibr/enricher/vulnmatch/osvlocal/internal/fakeserver"
 	"github.com/google/osv-scalibr/extractor"
+	"github.com/google/osv-scalibr/inventory"
 	"github.com/google/osv-scalibr/purl"
 	osvpb "github.com/ossf/osv-schema/bindings/go/osvschema"
 )
@@ -122,3 +125,30 @@ func TestSharedLocalMatcherSerializesInitialLoad(t *testing.T) {
 type unexpectedVulnerabilityCount struct{ got int }
 
 func (e *unexpectedVulnerabilityCount) Error() string { return "unexpected vulnerability count" }
+
+func TestEnrichTriesFailingSharedDatabaseOncePerScan(t *testing.T) {
+	var requests atomic.Int32
+	server := fakeserver.CreateZipServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	})
+	matcher, err := newSharedLocalMatcher(t.TempDir(), true, server.URL, server.Client(), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &Enricher{httpClient: server.Client(), matcher: matcher}
+
+	for scan := int32(1); scan <= 2; scan++ {
+		inv := &inventory.Inventory{}
+		for i := range 10 {
+			inv.Packages = append(inv.Packages, &extractor.Package{Name: fmt.Sprintf("package-%d", i), Version: "1.0.0", PURLType: purl.TypeNPM})
+		}
+		err := e.Enrich(t.Context(), nil, inv)
+		if err == nil || !strings.Contains(err.Error(), "npm ecosystem") {
+			t.Fatalf("Enrich() error = %v, want one naming the npm ecosystem", err)
+		}
+		if got := requests.Load(); got != scan {
+			t.Fatalf("database requests after scan %d = %d, want %d", scan, got, scan)
+		}
+	}
+}

@@ -82,6 +82,7 @@ func (g *GitFS) Open(name string) (fs.File, error) {
 
 	if name == "." {
 		return &openDir{
+			g: g,
 			info: &fileInfo{
 				name:    ".",
 				size:    0,
@@ -108,6 +109,7 @@ func (g *GitFS) Open(name string) (fs.File, error) {
 			return nil, &fs.PathError{Op: "open", Path: name, Err: err}
 		}
 		return &openDir{
+			g: g,
 			info: &fileInfo{
 				name:    path.Base(name),
 				size:    0,
@@ -174,15 +176,7 @@ func (g *GitFS) ReadDir(name string) ([]fs.DirEntry, error) {
 
 	var res []fs.DirEntry
 	for _, e := range entries {
-		res = append(res, &dirEntry{
-			info: &fileInfo{
-				name:    e.Name,
-				size:    0, // We don't know size without fetching object, but DirEntry doesn't strictly require it for IsDir/Name
-				mode:    g.mapMode(e.Mode),
-				modTime: g.commitTime,
-				isDir:   e.Mode == filemode.Dir,
-			},
-		})
+		res = append(res, g.dirEntry(e))
 	}
 	return res, nil
 }
@@ -265,12 +259,39 @@ func (fi *fileInfo) Sys() any           { return nil }
 // dirEntry implements fs.DirEntry
 type dirEntry struct {
 	info *fileInfo
+	g    *GitFS
+	hash plumbing.Hash
 }
 
-func (de *dirEntry) Name() string               { return de.info.Name() }
-func (de *dirEntry) IsDir() bool                { return de.info.IsDir() }
-func (de *dirEntry) Type() fs.FileMode          { return de.info.Mode().Type() }
-func (de *dirEntry) Info() (fs.FileInfo, error) { return de.info, nil }
+func (g *GitFS) dirEntry(e object.TreeEntry) *dirEntry {
+	return &dirEntry{
+		info: &fileInfo{
+			name:    e.Name,
+			mode:    g.mapMode(e.Mode),
+			modTime: g.commitTime,
+			isDir:   e.Mode == filemode.Dir,
+		},
+		g:    g,
+		hash: e.Hash,
+	}
+}
+
+func (de *dirEntry) Name() string      { return de.info.Name() }
+func (de *dirEntry) IsDir() bool       { return de.info.IsDir() }
+func (de *dirEntry) Type() fs.FileMode { return de.info.Mode().Type() }
+
+// The scan walker reads sizes from Info() to enforce file size limits, so a
+// blob must not report 0 here. Submodule commits are not in the object store.
+func (de *dirEntry) Info() (fs.FileInfo, error) {
+	if de.info.isDir {
+		return de.info, nil
+	}
+	info := *de.info
+	if size, err := de.g.repo.Storer.EncodedObjectSize(de.hash); err == nil {
+		info.size = size
+	}
+	return &info, nil
+}
 
 // openFile implements fs.File for a blob
 type openFile struct {
@@ -314,6 +335,7 @@ func (f *openFile) Close() error {
 
 // openDir implements fs.File for a directory
 type openDir struct {
+	g       *GitFS
 	info    *fileInfo
 	entries []object.TreeEntry
 	offset  int
@@ -346,31 +368,8 @@ func (d *openDir) ReadDir(n int) ([]fs.DirEntry, error) {
 
 	var res []fs.DirEntry
 	for i := 0; i < count && d.offset < len(d.entries); i++ {
-		e := d.entries[d.offset]
+		res = append(res, d.g.dirEntry(d.entries[d.offset]))
 		d.offset++
-		
-		// We need to map mode here too
-		mode := fs.FileMode(0644)
-		isDir := false
-		if e.Mode == filemode.Dir {
-			mode = fs.ModeDir | 0555
-			isDir = true
-		} else if e.Mode == filemode.Symlink {
-			mode = fs.ModeSymlink | 0555
-		} else if e.Mode == filemode.Executable {
-			mode = 0755
-		}
-
-		res = append(res, &dirEntry{
-			info: &fileInfo{
-				name:    e.Name,
-				size:    0, // Unknown size without lookup
-				mode:    mode,
-				modTime: d.info.modTime, // Inherit from parent/commit
-				isDir:   isDir,
-			},
-		})
 	}
 	return res, nil
 }
-
