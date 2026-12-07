@@ -20,7 +20,10 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"sync"
+	"time"
 
+	"github.com/google/osv-scalibr/enricher/vulnmatch/osvlocal/internal/vulns"
 	osvutil "github.com/google/osv-scalibr/enricher/vulnmatch/osvutil"
 	"github.com/google/osv-scalibr/extractor"
 	"github.com/google/osv-scalibr/log"
@@ -36,11 +39,24 @@ type localMatcher struct {
 	zippedDBRemoteHost string
 
 	dbBasePath string
-	dbs        map[osvconstants.Ecosystem]*zipDB
+	mu         sync.Mutex
+	dbs        map[osvconstants.Ecosystem]*cachedDB
 	downloadDB bool
-	// failedDBs keeps track of the errors when getting databases for each ecosystem
-	failedDBs  map[osvconstants.Ecosystem]error
-	httpClient *http.Client
+	// fullLoad loads every advisory in an ecosystem. This is required when the
+	// matcher is reused across scans whose package sets differ.
+	fullLoad bool
+	// refreshInterval controls when a shared database is checked for updates.
+	// A non-positive duration keeps a loaded result for the matcher's lifetime.
+	refreshInterval time.Duration
+	httpClient      *http.Client
+}
+
+type cachedDB struct {
+	mu          sync.Mutex
+	db          *zipDB
+	sqlite      *sqliteStore
+	err         error
+	lastAttempt time.Time
 }
 
 func newlocalMatcher(localDBPath string, downloadDB bool, zippedDBRemoteHost string, httpClient *http.Client) (*localMatcher, error) {
@@ -53,11 +69,20 @@ func newlocalMatcher(localDBPath string, downloadDB bool, zippedDBRemoteHost str
 		zippedDBRemoteHost: zippedDBRemoteHost,
 
 		dbBasePath: dbBasePath,
-		dbs:        make(map[osvconstants.Ecosystem]*zipDB),
+		dbs:        make(map[osvconstants.Ecosystem]*cachedDB),
 		downloadDB: downloadDB,
-		failedDBs:  make(map[osvconstants.Ecosystem]error),
 		httpClient: httpClient,
 	}, nil
+}
+
+func newSharedLocalMatcher(localDBPath string, downloadDB bool, zippedDBRemoteHost string, httpClient *http.Client, refreshInterval time.Duration) (*localMatcher, error) {
+	matcher, err := newlocalMatcher(localDBPath, downloadDB, zippedDBRemoteHost, httpClient)
+	if err != nil {
+		return nil, err
+	}
+	matcher.fullLoad = true
+	matcher.refreshInterval = refreshInterval
+	return matcher, nil
 }
 
 func (matcher *localMatcher) MatchVulnerabilities(ctx context.Context, pkg *extractor.Package, pkgs []*extractor.Package) ([]*osvpb.Vulnerability, error) {
@@ -81,22 +106,83 @@ func (matcher *localMatcher) MatchVulnerabilities(ctx context.Context, pkg *extr
 		eco = "GIT"
 	}
 
+	if matcher.fullLoad {
+		store, err := matcher.loadSQLiteStore(ctx, eco)
+		if err != nil {
+			return nil, err
+		}
+		return store.Match(ctx, np.Name, eco == "GIT", pkg)
+	}
+
 	db, err := matcher.loadDBFromCache(ctx, eco, pkgs)
 
 	if err != nil {
 		return nil, err
 	}
 
-	return VulnerabilitiesAffectingPackage(db.Vulnerabilities, pkg), nil
+	candidates := db.Vulnerabilities
+	if eco != "GIT" {
+		candidates = db.vulnerabilitiesByPackage[vulns.NormalizeName(np.Name, string(eco))]
+	}
+	return VulnerabilitiesAffectingPackage(candidates, pkg), nil
+}
+
+func (matcher *localMatcher) loadSQLiteStore(ctx context.Context, eco osvconstants.Ecosystem) (*sqliteStore, error) {
+	matcher.mu.Lock()
+	entry, ok := matcher.dbs[eco]
+	if !ok {
+		entry = &cachedDB{}
+		matcher.dbs[eco] = entry
+	}
+	matcher.mu.Unlock()
+
+	entry.mu.Lock()
+	if entry.sqlite == nil {
+		store, err := newSQLiteStore(sqliteStoreConfig{
+			name:            string(eco),
+			dbBasePath:      matcher.dbBasePath,
+			archiveURL:      fmt.Sprintf("%s/%s/all.zip", matcher.zippedDBRemoteHost, eco),
+			offline:         !matcher.downloadDB,
+			httpClient:      matcher.httpClient,
+			refreshInterval: matcher.refreshInterval,
+		})
+		if err != nil {
+			entry.mu.Unlock()
+			return nil, err
+		}
+		entry.sqlite = store
+	}
+	store := entry.sqlite
+	entry.mu.Unlock()
+
+	if err := store.Ensure(ctx); err != nil {
+		return nil, err
+	}
+	return store, nil
 }
 
 func (matcher *localMatcher) loadDBFromCache(ctx context.Context, eco osvconstants.Ecosystem, invs []*extractor.Package) (*zipDB, error) {
-	if db, ok := matcher.dbs[eco]; ok {
-		return db, nil
+	matcher.mu.Lock()
+	entry, ok := matcher.dbs[eco]
+	if !ok {
+		entry = &cachedDB{}
+		matcher.dbs[eco] = entry
+	}
+	matcher.mu.Unlock()
+
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+
+	if !entry.lastAttempt.IsZero() && (matcher.refreshInterval <= 0 || time.Since(entry.lastAttempt) < matcher.refreshInterval) {
+		if entry.db != nil {
+			return entry.db, nil
+		}
+		return nil, entry.err
 	}
 
-	if matcher.failedDBs[eco] != nil {
-		return nil, matcher.failedDBs[eco]
+	packages := invs
+	if matcher.fullLoad {
+		packages = nil
 	}
 
 	db, err := newZippedDB(
@@ -105,21 +191,25 @@ func (matcher *localMatcher) loadDBFromCache(ctx context.Context, eco osvconstan
 		string(eco),
 		fmt.Sprintf("%s/%s/all.zip", matcher.zippedDBRemoteHost, eco),
 		!matcher.downloadDB,
-		invs,
+		packages,
 		matcher.httpClient,
 	)
+	entry.lastAttempt = time.Now()
 
 	if err != nil {
-		err = fmt.Errorf("could not load db for %s ecosystem: %w", eco, err)
-		matcher.failedDBs[eco] = err
-		log.Errorf("%v", err)
-
-		return nil, err
+		entry.err = fmt.Errorf("could not load db for %s ecosystem: %w", eco, err)
+		if entry.db != nil {
+			log.Warnf("could not refresh db for %s ecosystem; using cached database: %v", eco, err)
+			return entry.db, nil
+		}
+		log.Errorf("%v", entry.err)
+		return nil, entry.err
 	}
 
 	log.Infof("Loaded %s local db from %s", db.Name, db.StoredAt)
 
-	matcher.dbs[eco] = db
+	entry.db = db
+	entry.err = nil
 
 	return db, nil
 }
