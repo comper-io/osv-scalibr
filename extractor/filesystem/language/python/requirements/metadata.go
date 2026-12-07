@@ -32,6 +32,9 @@ type Metadata struct {
 	VersionComparator string
 	// The dependency requirement to used for dependency resolution
 	Requirement string
+	// Whether the install declares a constraints file (-c/--constraint). The constraints are not
+	// applied, so resolving such requirements would not reflect what pip installs.
+	HasConstraints bool
 }
 
 // ToProto converts the Metadata struct to a PythonRequirementsMetadata proto.

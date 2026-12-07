@@ -145,6 +145,13 @@ func (e Enricher) Enrich(ctx context.Context, input *enricher.ScanInput, inv *in
 			// https://pip.pypa.io/en/stable/topics/secure-installs/#hash-checking-mode
 			continue
 		}
+		if slices.ContainsFunc(list, func(p *extractor.Package) bool {
+			return p.Metadata.(*requirements.Metadata).HasConstraints
+		}) {
+			// The constraints are not applied, and resolving without them is both
+			// wrong and potentially unbounded (e.g. Airflow without its pins).
+			continue
+		}
 
 		// For each manifest, perform dependency resolution.
 		pkgs, err := e.resolve(ctx, path, list, input.ScanRoot.Path)

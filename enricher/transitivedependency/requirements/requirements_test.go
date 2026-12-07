@@ -270,3 +270,48 @@ func TestNewEnricher(t *testing.T) {
 		})
 	}
 }
+
+func TestEnricher_Enrich_SkipsConstrainedRequirements(t *testing.T) {
+	input := enricher.ScanInput{
+		ScanRoot: &scalibrfs.ScanRoot{
+			Path: "testdata",
+			FS:   scalibrfs.DirFS("."),
+		},
+	}
+	newInventory := func() inventory.Inventory {
+		return inventory.Inventory{
+			Packages: []*extractor.Package{
+				{
+					Name:     "alice",
+					PURLType: purl.TypePyPi,
+					Location: extractor.LocationFromPath("testdata/requirements.txt"),
+					Metadata: &requirementsextractor.Metadata{Requirement: "alice"},
+					Plugins:  []string{"python/requirements"},
+				},
+				{
+					Name:     "bob",
+					Version:  "2.0.0",
+					PURLType: purl.TypePyPi,
+					Location: extractor.LocationFromPath("testdata/requirements.txt"),
+					Metadata: &requirementsextractor.Metadata{VersionComparator: "==", Requirement: "bob==2.0.0", HasConstraints: true},
+					Plugins:  []string{"python/requirements"},
+				},
+			},
+		}
+	}
+
+	e, err := requirements.New(configtest.NewFakePluginConfig())
+	if err != nil {
+		t.Fatalf("requirements.New(): %v", err)
+	}
+	// A nil client panics on any resolver call.
+	e.(*requirements.Enricher).Client = nil
+
+	inv := newInventory()
+	if err := e.Enrich(t.Context(), &input, &inv); err != nil {
+		t.Fatalf("failed to enrich: %v", err)
+	}
+	if diff := cmp.Diff(newInventory(), inv); diff != "" {
+		t.Errorf("Enrich() changed a constrained inventory (-want +got):\n%s", diff)
+	}
+}

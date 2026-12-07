@@ -139,7 +139,7 @@ func (e Extractor) Extract(ctx context.Context, input *filesystem.ScanInput) (in
 	// Additional paths to recursive files found during extraction.
 	var extraPaths pathQueue
 	var pkgs []*extractor.Package
-	newRepos, newPaths, err := extractFromPath(input.Reader, input.Path)
+	newRepos, newPaths, constrained, err := extractFromPath(input.Reader, input.Path)
 	if err != nil {
 		return inventory.Inventory{}, err
 	}
@@ -150,18 +150,26 @@ func (e Extractor) Extract(ctx context.Context, input *filesystem.ScanInput) (in
 	pkgs = append(pkgs, newRepos...)
 
 	// Process all the recursive files that we found.
-	extraPKG := extractFromExtraPaths(input.Path, extraPaths, input.FS)
+	extraPKG, extraConstrained := extractFromExtraPaths(input.Path, extraPaths, input.FS)
 	pkgs = append(pkgs, extraPKG...)
+
+	// Constraints apply to the whole install, including files on either side of a -r.
+	if constrained || extraConstrained {
+		for _, p := range pkgs {
+			p.Metadata.(*Metadata).HasConstraints = true
+		}
+	}
 
 	return inventory.Inventory{Packages: pkgs}, nil
 }
 
-func extractFromExtraPaths(initPath string, extraPaths pathQueue, fsys scalibrfs.FS) []*extractor.Package {
+func extractFromExtraPaths(initPath string, extraPaths pathQueue, fsys scalibrfs.FS) ([]*extractor.Package, bool) {
 	// File paths with packages already found in this extraction.
 	// We store these to remove duplicates in diamond dependency cases and prevent
 	// infinite loops in misconfigured lockfiles with cyclical deps.
 	var found = map[string]bool{initPath: true}
 	var pkgs []*extractor.Package
+	constrained := false
 
 	for len(extraPaths) > 0 {
 		inc := extraPaths[0]
@@ -169,12 +177,13 @@ func extractFromExtraPaths(initPath string, extraPaths pathQueue, fsys scalibrfs
 		if _, exists := found[inc.path]; exists {
 			continue
 		}
-		newPKG, newPaths, err := openAndExtractFromFile(inc.path, fsys)
+		newPKG, newPaths, newConstrained, err := openAndExtractFromFile(inc.path, fsys)
 		if err != nil {
 			log.Warnf("openAndExtractFromFile(%q): %v", inc.path, err)
 			continue
 		}
 		found[inc.path] = true
+		constrained = constrained || newConstrained
 		extraPaths = append(extraPaths, newPaths...)
 		for _, p := range newPKG {
 			// Note the path through which we refer to this requirements.txt file.
@@ -186,21 +195,22 @@ func extractFromExtraPaths(initPath string, extraPaths pathQueue, fsys scalibrfs
 		pkgs = append(pkgs, newPKG...)
 	}
 
-	return pkgs
+	return pkgs, constrained
 }
 
-func openAndExtractFromFile(path string, fs scalibrfs.FS) ([]*extractor.Package, pathQueue, error) {
+func openAndExtractFromFile(path string, fs scalibrfs.FS) ([]*extractor.Package, pathQueue, bool, error) {
 	reader, err := fs.Open(filepath.ToSlash(path))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	defer reader.Close()
 	return extractFromPath(reader, path)
 }
 
-func extractFromPath(reader io.Reader, path string) ([]*extractor.Package, pathQueue, error) {
+func extractFromPath(reader io.Reader, path string) ([]*extractor.Package, pathQueue, bool, error) {
 	var pkgs []*extractor.Package
 	var extraPaths pathQueue
+	constrained := false
 	s := bufio.NewScanner(reader)
 	lineNum := 0
 	for s.Scan() {
@@ -233,6 +243,10 @@ func extractFromPath(reader io.Reader, path string) ([]*extractor.Package, pathQ
 					},
 				},
 			})
+		}
+
+		if strings.HasPrefix(l, "-c") || strings.HasPrefix(l, "--constraint") {
+			constrained = true
 		}
 
 		if strings.HasPrefix(l, "-") {
@@ -268,7 +282,7 @@ func extractFromPath(reader io.Reader, path string) ([]*extractor.Package, pathQ
 		})
 	}
 
-	return pkgs, extraPaths, s.Err()
+	return pkgs, extraPaths, constrained, s.Err()
 }
 
 // readLine reads a line from the scanner, removes comments and joins it with
