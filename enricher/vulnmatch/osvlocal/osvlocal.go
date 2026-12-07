@@ -27,11 +27,13 @@ import (
 
 	cpb "github.com/google/osv-scalibr/binary/proto/config_go_proto"
 	"github.com/google/osv-scalibr/enricher"
+	osvutil "github.com/google/osv-scalibr/enricher/vulnmatch/osvutil"
 	"github.com/google/osv-scalibr/extractor"
 	"github.com/google/osv-scalibr/inventory"
 	"github.com/google/osv-scalibr/inventory/vex"
 	"github.com/google/osv-scalibr/plugin"
 	"github.com/google/osv-scalibr/plugin/config"
+	"github.com/ossf/osv-schema/bindings/go/osvconstants"
 )
 
 const (
@@ -196,8 +198,14 @@ func (e *Enricher) Enrich(ctx context.Context, _ *enricher.ScanInput, inv *inven
 	}
 
 	// The matcher may be shared across scans, so failures are tracked per call.
-	failedDBs := make(map[string]error)
+	// A shared database that failed to load is not cached as failed, so the
+	// rest of its ecosystem is skipped rather than retrying for every package.
+	failedDBs := make(map[osvconstants.Ecosystem]error)
 	for _, pkg := range inv.Packages {
+		eco := osvutil.ParsePackage(pkg).Ecosystem.Ecosystem
+		if failedDBs[eco] != nil {
+			continue
+		}
 		vulns, err := dbs.MatchVulnerabilities(ctx, pkg, inv.Packages)
 
 		if err != nil {
@@ -206,7 +214,7 @@ func (e *Enricher) Enrich(ctx context.Context, _ *enricher.ScanInput, inv *inven
 			if ctx.Err() != nil {
 				return err
 			}
-			failedDBs[err.Error()] = err
+			failedDBs[eco] = err
 			continue
 		}
 
@@ -226,8 +234,8 @@ func (e *Enricher) Enrich(ctx context.Context, _ *enricher.ScanInput, inv *inven
 
 	if len(failedDBs) > 0 {
 		errs := make([]error, 0, len(failedDBs))
-		for _, msg := range slices.Sorted(maps.Keys(failedDBs)) {
-			errs = append(errs, failedDBs[msg])
+		for _, eco := range slices.Sorted(maps.Keys(failedDBs)) {
+			errs = append(errs, failedDBs[eco])
 		}
 		return errors.Join(errs...)
 	}
