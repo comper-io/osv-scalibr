@@ -206,3 +206,26 @@ func assertSQLiteMatchID(t *testing.T, store *sqliteStore, pkg *extractor.Packag
 		t.Fatalf("matches = %v, want only %s", matches, want)
 	}
 }
+
+func TestSQLiteMatchNormalizesPackageNames(t *testing.T) {
+	vuln := npmVulnerability("OSV-CRATE", "Foo_Bar")
+	vuln.Affected[0].Package.Ecosystem = "crates.io"
+	state := &mutableArchiveServer{t: t}
+	state.set(vuln, nil, nil)
+	server := httptest.NewServer(state)
+	t.Cleanup(server.Close)
+	store, err := newSQLiteStore(sqliteStoreConfig{
+		name:       "crates.io",
+		dbBasePath: t.TempDir(),
+		archiveURL: server.URL,
+		httpClient: server.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Ensure(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	pkg := &extractor.Package{Name: "foo-bar", Version: "1.0.0", PURLType: purl.TypeCargo}
+	assertSQLiteMatchID(t, store, pkg, "OSV-CRATE")
+}

@@ -35,6 +35,7 @@ import (
 	"github.com/google/osv-scalibr/enricher/vulnmatch/osvlocal/internal/vulns"
 	"github.com/google/osv-scalibr/extractor"
 	"github.com/google/osv-scalibr/log"
+	"github.com/ossf/osv-schema/bindings/go/osvconstants"
 	osvpb "github.com/ossf/osv-schema/bindings/go/osvschema"
 	"google.golang.org/protobuf/encoding/protojson"
 	_ "modernc.org/sqlite"
@@ -432,16 +433,24 @@ func (s *sqliteStore) openNewestGeneration() error {
 }
 
 func (s *sqliteStore) Match(ctx context.Context, packageName string, git bool, pkg *extractor.Package) ([]*osvpb.Vulnerability, error) {
-	table, column, key := "package_advisories", "package", packageName
+	table, column, key := "package_advisories", "i.package", vulns.NormalizeName(packageName, s.cfg.name)
+	// Generations index raw advisory names, so the expressions below mirror
+	// vulns.NormalizeName instead of changing the on-disk format.
+	switch s.cfg.name {
+	case string(osvconstants.EcosystemNuGet):
+		column = "lower(i.package)"
+	case string(osvconstants.EcosystemCratesIO):
+		column = "replace(lower(i.package), '_', '-')"
+	}
 	if git {
-		table, column, key = "git_advisories", "repo", vulns.NormalizeRepo(packageName)
+		table, column, key = "git_advisories", "i.repo", vulns.NormalizeRepo(packageName)
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.active == nil {
 		return nil, errors.New("SQLite vulnerability database is not loaded")
 	}
-	query := fmt.Sprintf("SELECT a.json FROM %s i JOIN advisories a ON a.id=i.advisory_id WHERE i.%s=?", table, column)
+	query := fmt.Sprintf("SELECT a.json FROM %s i JOIN advisories a ON a.id=i.advisory_id WHERE %s=?", table, column)
 	rows, err := s.active.QueryContext(ctx, query, key)
 	if err != nil {
 		return nil, err
