@@ -161,6 +161,39 @@ func (matcher *localMatcher) loadSQLiteStore(ctx context.Context, eco osvconstan
 	return store, nil
 }
 
+// refreshCachedEcosystems brings every ecosystem already in the cache directory
+// up to date. A scan only triggers a refresh of the ecosystems it touches and is
+// itself answered from the generation that was active when it arrived, so an
+// ecosystem nobody scanned for weeks would otherwise answer its next scan with
+// weeks-old advisories. Ecosystems are refreshed one at a time because the
+// distro databases are multi-gigabyte builds.
+func (matcher *localMatcher) refreshCachedEcosystems(ctx context.Context) {
+	entries, err := os.ReadDir(matcher.dbBasePath)
+	if err != nil {
+		log.Warnf("could not list cached OSV databases in %s: %v", matcher.dbBasePath, err)
+		return
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		store, err := matcher.loadSQLiteStore(ctx, osvconstants.Ecosystem(entry.Name()))
+		if err == nil {
+			err = store.refresh(ctx)
+		}
+		if err != nil {
+			log.Warnf("could not refresh cached %s vulnerability database: %v", entry.Name(), err)
+		}
+	}
+}
+
+func (matcher *localMatcher) keepCachedEcosystemsFresh() {
+	for {
+		matcher.refreshCachedEcosystems(context.Background())
+		time.Sleep(matcher.refreshInterval)
+	}
+}
+
 func (matcher *localMatcher) loadDBFromCache(ctx context.Context, eco osvconstants.Ecosystem, invs []*extractor.Package) (*zipDB, error) {
 	matcher.mu.Lock()
 	entry, ok := matcher.dbs[eco]

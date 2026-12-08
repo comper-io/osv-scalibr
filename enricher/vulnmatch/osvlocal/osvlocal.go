@@ -92,6 +92,9 @@ func (p *matcherPool) get(cfg matcherConfig) (*localMatcher, error) {
 	if err != nil {
 		return nil, err
 	}
+	if cfg.download {
+		go matcher.keepCachedEcosystemsFresh()
+	}
 	p.matchers[cfg] = matcher
 	return matcher, nil
 }
