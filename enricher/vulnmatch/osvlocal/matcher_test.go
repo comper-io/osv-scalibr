@@ -122,6 +122,35 @@ func TestSharedLocalMatcherSerializesInitialLoad(t *testing.T) {
 	}
 }
 
+func TestRefreshCachedEcosystemsUpdatesUnscannedEcosystem(t *testing.T) {
+	state := &mutableArchiveServer{t: t}
+	state.set(npmVulnerability("OSV-OLD", "package-a"), nil, nil)
+	server := httptest.NewServer(state)
+	t.Cleanup(server.Close)
+	cacheDir := t.TempDir()
+	pkg := &extractor.Package{Name: "package-a", Version: "1.0.0", PURLType: purl.TypeNPM}
+
+	previous, err := newSharedLocalMatcher(cacheDir, true, server.URL, server.Client(), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vulns, err := previous.MatchVulnerabilities(t.Context(), pkg, nil); err != nil || len(vulns) != 1 || vulns[0].GetId() != "OSV-OLD" {
+		t.Fatalf("seeding match = %v, %v", vulns, err)
+	}
+
+	state.set(npmVulnerability("OSV-NEW", "package-a"), nil, nil)
+	restarted, err := newSharedLocalMatcher(cacheDir, true, server.URL, server.Client(), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.refreshCachedEcosystems(t.Context())
+
+	vulns, err := restarted.MatchVulnerabilities(t.Context(), pkg, nil)
+	if err != nil || len(vulns) != 1 || vulns[0].GetId() != "OSV-NEW" {
+		t.Fatalf("first scan after background refresh = %v, %v; want OSV-NEW", vulns, err)
+	}
+}
+
 type unexpectedVulnerabilityCount struct{ got int }
 
 func (e *unexpectedVulnerabilityCount) Error() string { return "unexpected vulnerability count" }
